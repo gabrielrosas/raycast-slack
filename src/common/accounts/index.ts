@@ -1,12 +1,25 @@
-import { Color, getPreferenceValues } from "@raycast/api";
-import { createHash } from "node:crypto";
+import { Color } from "@raycast/api";
 import { createSlackClient, SlackApiError, SlackClient, slackErrorCode } from "../api/client";
-import { authTest } from "../api/users";
-import { getLocalToken, loadStoredAccounts, removeStoredAccount, upsertStoredAccount } from "../storage/accounts";
-import { Account, AccountSource } from "./types";
+import { ensureMigrated } from "../migration";
+import {
+  deleteLocalToken,
+  getLocalToken,
+  loadStoredAccounts,
+  removeStoredAccount,
+  setLocalToken,
+  updateStoredAccount,
+  upsertStoredAccount,
+} from "../storage/accounts";
+import { removeConversations } from "../storage/conversations";
+import { removeTeamFromFollows } from "../storage/follows";
+import { removeTeamFromConversationTags } from "../storage/tags";
+import { removeUserDirectory } from "../storage/users";
+import { authTestAccount, getPreferenceToken, hashToken } from "./auth";
+import { Account } from "./types";
 
 export * from "./types";
 export * from "./keys";
+export { authTestAccount, domainFromUrl, hashToken } from "./auth";
 
 export const ACCOUNT_COLORS: { name: string; value: Color }[] = [
   { name: "Blue", value: Color.Blue },
@@ -17,24 +30,6 @@ export const ACCOUNT_COLORS: { name: string; value: Color }[] = [
   { name: "Yellow", value: Color.Yellow },
   { name: "Red", value: Color.Red },
 ];
-
-function getPreferenceToken(): string | undefined {
-  const { token } = getPreferenceValues<{ token?: string }>();
-  return token?.trim() || undefined;
-}
-
-export function hashToken(token: string): string {
-  return createHash("sha256").update(token).digest("hex").slice(0, 16);
-}
-
-/** `https://acme.slack.com/` → `acme`. */
-export function domainFromUrl(url: string): string {
-  try {
-    return new URL(url).hostname.split(".")[0] ?? "";
-  } catch {
-    return "";
-  }
-}
 
 export function accountLabel(account: Account): string {
   return account.alias?.trim() || account.teamName || account.domain || account.teamId;
@@ -52,21 +47,6 @@ export function findAccountByDomain(accounts: Account[], domain: string | undefi
   if (!domain) return undefined;
   const d = domain.toLowerCase();
   return accounts.find((a) => a.domain.toLowerCase() === d);
-}
-
-/** Runs `auth.test` with a raw token and builds the Account record for it (no alias/color). */
-export async function authTestAccount(token: string, source: AccountSource): Promise<Account> {
-  const info = await authTest(createSlackClient(token));
-  return {
-    teamId: info.teamId,
-    teamName: info.teamName,
-    url: info.url,
-    domain: domainFromUrl(info.url),
-    userId: info.userId,
-    userName: info.userName,
-    source,
-    tokenHash: hashToken(token),
-  };
 }
 
 export async function getAccountToken(account: Account): Promise<string | undefined> {
@@ -92,6 +72,7 @@ export type AccountsState = {
  * `auth.test` for the preference token runs only when the token changed since it was cached.
  */
 export async function resolveAccounts(): Promise<AccountsState> {
+  await ensureMigrated();
   const stored = await loadStoredAccounts();
   const prefToken = getPreferenceToken();
   let primary = stored.find((a) => a.source === "preference");
@@ -131,4 +112,72 @@ export async function resolveAccounts(): Promise<AccountsState> {
 
 export async function getAccounts(): Promise<Account[]> {
   return (await resolveAccounts()).accounts;
+}
+
+/**
+ * Validates a token with `auth.test` and stores it as a local account. Throws `SlackApiError`
+ * (`invalid_auth`, `already_added`, …) without saving anything when it can't be added.
+ */
+export async function addLocalAccount(token: string, meta: { alias?: string; color?: Color } = {}): Promise<Account> {
+  const fresh = await authTestAccount(token.trim(), "local");
+  const { accounts } = await resolveAccounts();
+  if (accounts.some((a) => a.teamId === fresh.teamId)) {
+    throw new SlackApiError("already_added", `${fresh.teamName} is already added`);
+  }
+  const usedColors = new Set(accounts.map(accountColor));
+  const account: Account = {
+    ...fresh,
+    alias: meta.alias?.trim() || undefined,
+    color: meta.color ?? ACCOUNT_COLORS.find((c) => !usedColors.has(c.value))?.value,
+  };
+  await setLocalToken(account.teamId, token.trim());
+  await upsertStoredAccount(account);
+  return account;
+}
+
+export async function updateAccountMeta(teamId: string, meta: { alias?: string; color?: Color }): Promise<void> {
+  await updateStoredAccount(teamId, (a) => ({ ...a, alias: meta.alias?.trim() || undefined, color: meta.color }));
+}
+
+/** Re-runs `auth.test` for an account and records the result in its status. */
+export async function revalidateAccount(account: Account): Promise<Account> {
+  try {
+    const token = await getAccountToken(account);
+    if (!token) throw new SlackApiError("not_authed");
+    const fresh = await authTestAccount(token, account.source);
+    let updated: Account = account;
+    await updateStoredAccount(account.teamId, (a) => {
+      updated = {
+        ...a,
+        teamName: fresh.teamName,
+        url: fresh.url,
+        domain: fresh.domain,
+        userId: fresh.userId,
+        userName: fresh.userName,
+        tokenHash: fresh.tokenHash,
+        status: { ...a.status, ok: true, error: undefined },
+      };
+      return updated;
+    });
+    return updated;
+  } catch (error) {
+    const code = slackErrorCode(error);
+    await updateStoredAccount(account.teamId, (a) => ({ ...a, status: { ...a.status, ok: false, error: code } }));
+    throw error;
+  }
+}
+
+/**
+ * Removes a workspace and everything cached for it: token, `conversations:T`, `users:T` and the
+ * `T:*` entries of follows, ignored and tag assignments. Tag definitions are global and stay.
+ */
+export async function removeAccount(teamId: string): Promise<void> {
+  await removeStoredAccount(teamId);
+  await Promise.all([
+    deleteLocalToken(teamId),
+    removeConversations(teamId),
+    removeUserDirectory(teamId),
+    removeTeamFromFollows(teamId),
+    removeTeamFromConversationTags(teamId),
+  ]);
 }
