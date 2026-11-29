@@ -1,4 +1,4 @@
-import { slackAxios } from "./client";
+import { SlackApiError, SlackClient } from "./client";
 import { ChannelInfo } from "./types";
 
 export type RawConversation = {
@@ -19,14 +19,18 @@ export type RawConversation = {
 
 type GetConversationsResponse = {
   ok: boolean;
-  channels: RawConversation[];
-  response_metadata: { next_cursor?: string };
+  error?: string;
+  channels?: RawConversation[];
+  response_metadata?: { next_cursor?: string };
 };
 
-export async function getConversations(cursor?: string): Promise<RawConversation[]> {
-  console.log("getConversations", cursor || "start");
-  try {
-    const response = await slackAxios.get<GetConversationsResponse>("/conversations.list", {
+/** All conversations the user is in. Throws `SlackApiError` so the sync can flag the account. */
+export async function getConversations(client: SlackClient): Promise<RawConversation[]> {
+  const out: RawConversation[] = [];
+  let cursor: string | undefined;
+  do {
+    console.log("getConversations", cursor || "start");
+    const response = await client.get<GetConversationsResponse>("/conversations.list", {
       params: {
         limit: 1000,
         cursor,
@@ -34,14 +38,11 @@ export async function getConversations(cursor?: string): Promise<RawConversation
         exclude_archived: true,
       },
     });
-    if (response.data.response_metadata.next_cursor) {
-      return [...response.data.channels, ...(await getConversations(response.data.response_metadata.next_cursor))];
-    }
-    return response.data.channels;
-  } catch (error) {
-    console.error(error);
-    return [];
-  }
+    if (!response.data.ok) throw new SlackApiError(response.data.error ?? "unknown_error");
+    out.push(...(response.data.channels ?? []));
+    cursor = response.data.response_metadata?.next_cursor || undefined;
+  } while (cursor);
+  return out;
 }
 
 type GetConversationInfoFullResponse = {
@@ -50,9 +51,9 @@ type GetConversationInfoFullResponse = {
   channel?: ChannelInfo;
 };
 
-export async function getConversationInfo(channelId: string): Promise<ChannelInfo | null> {
+export async function getConversationInfo(client: SlackClient, channelId: string): Promise<ChannelInfo | null> {
   try {
-    const response = await slackAxios.get<GetConversationInfoFullResponse>("/conversations.info", {
+    const response = await client.get<GetConversationInfoFullResponse>("/conversations.info", {
       params: { channel: channelId },
     });
     if (!response.data.ok) return null;
@@ -63,9 +64,9 @@ export async function getConversationInfo(channelId: string): Promise<ChannelInf
   }
 }
 
-export async function getChannelLastRead(channelId: string): Promise<string | null> {
+export async function getChannelLastRead(client: SlackClient, channelId: string): Promise<string | null> {
   try {
-    const response = await slackAxios.get<{ ok: boolean; channel?: { last_read?: string } }>("/conversations.info", {
+    const response = await client.get<{ ok: boolean; channel?: { last_read?: string } }>("/conversations.info", {
       params: { channel: channelId },
     });
     if (!response.data.ok) return null;
@@ -78,7 +79,7 @@ export async function getChannelLastRead(channelId: string): Promise<string | nu
 
 type GetConversationInfoResponse = {
   ok: boolean;
-  channel: {
+  channel?: {
     unread_count?: number;
     unread_count_display?: number;
     last_read?: string;
@@ -90,12 +91,16 @@ type GetHistoryResponse = {
   messages: { ts: string }[];
 };
 
-export async function getConversationUnreadCount(channelId: string): Promise<{ unreadCount: number } | null> {
+export async function getConversationUnreadCount(
+  client: SlackClient,
+  channelId: string,
+): Promise<{ unreadCount: number } | null> {
   try {
-    const infoResponse = await slackAxios.get<GetConversationInfoResponse>("/conversations.info", {
+    const infoResponse = await client.get<GetConversationInfoResponse>("/conversations.info", {
       params: { channel: channelId },
     });
     const ch = infoResponse.data.channel;
+    if (!infoResponse.data.ok || !ch) return null;
 
     if (ch.unread_count !== undefined) {
       return { unreadCount: ch.unread_count_display ?? ch.unread_count };
@@ -103,7 +108,7 @@ export async function getConversationUnreadCount(channelId: string): Promise<{ u
 
     if (!ch.last_read) return { unreadCount: 0 };
 
-    const historyResponse = await slackAxios.get<GetHistoryResponse>("/conversations.history", {
+    const historyResponse = await client.get<GetHistoryResponse>("/conversations.history", {
       params: { channel: channelId, oldest: ch.last_read, limit: 100 },
     });
 

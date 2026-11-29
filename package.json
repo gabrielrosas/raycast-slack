@@ -10,9 +10,9 @@
     {
       "name": "token",
       "title": "Slack Token",
-      "description": "Your Slack user token (xoxp-...)",
+      "description": "User token (xoxp-...) of your primary workspace. Add more workspaces with the Slack Workspaces command.",
       "type": "password",
-      "required": true,
+      "required": false,
       "placeholder": "xoxp-..."
     },
     {
@@ -82,6 +82,13 @@
       "title": "Slack Show Messages",
       "description": "Show messages from a Slack thread or channel — paste a URL or launch from Slack Conversations",
       "icon": "conversations-icon.png",
+      "mode": "view"
+    },
+    {
+      "name": "workspaces",
+      "title": "Slack Workspaces",
+      "description": "Add, edit, re-validate and remove Slack workspaces",
+      "icon": "extension-icon.png",
       "mode": "view"
     },
     {

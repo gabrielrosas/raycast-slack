@@ -1,58 +1,59 @@
-import { updateCommandMetadata, environment, LaunchType, showHUD, LocalStorage } from "@raycast/api";
+import { updateCommandMetadata, environment, LaunchType, showHUD } from "@raycast/api";
 
 import { dayjs } from "./config/dayjs";
-import { getData } from "./common/api/data";
-import { getCurrentUser } from "./common/api/users";
-import { getConversationUnreadCount } from "./common/api/conversations";
-import { getFollowed, getIgnored, getTrackedIds } from "./common/storage/follows";
+import { accountLabel, resolveAccounts } from "./common/accounts";
+import { slackErrorCode } from "./common/api/client";
+import { AccountSyncStats, syncAccount } from "./common/sync-account";
+import { refreshUnreadCounts } from "./common/unread";
 
 export default async function main() {
   console.log("launchType", environment.launchType);
+  const userInitiated = environment.launchType === LaunchType.UserInitiated;
 
-  const [lastData, currentUser, followed, ignored] = await Promise.all([
-    LocalStorage.getItem<string>("conversations"),
-    getCurrentUser(),
-    getFollowed(),
-    getIgnored(),
-  ]);
-
-  await LocalStorage.setItem("currentUser", JSON.stringify(currentUser));
-
-  const { stats, conversations, users } = await getData(lastData ? JSON.parse(lastData) : {}, currentUser.id);
-
-  await LocalStorage.setItem("users", JSON.stringify(users));
-
-  // Determine which conversations to check for unread
-  const trackedIds = getTrackedIds(conversations, followed, ignored);
-  console.log(`[sync] Checking ${trackedIds.length} conversations for unread`);
-
-  // Fetch unread count for tracked conversations
-  const results = await Promise.all(
-    trackedIds.map(async (id) => {
-      const info = await getConversationUnreadCount(id);
-      return { id, info };
-    }),
-  );
-
-  // Update unread counts
-  let totalUnread = 0;
-  for (const { id, info } of results) {
-    if (!info || !conversations[id]) continue;
-    conversations[id].unreadCount = info.unreadCount;
-    if (info.unreadCount > 0) totalUnread++;
+  const { accounts, primaryError } = await resolveAccounts();
+  if (accounts.length === 0) {
+    const reason = primaryError ? `token error: ${primaryError}` : "no workspace configured";
+    console.log(`[sync] Nothing to sync (${reason})`);
+    if (userInitiated) await showHUD(`Slack sync - ${reason}`, { clearRootSearch: true });
+    return;
   }
 
-  await updateCommandMetadata({
-    subtitle: `🕓 ${dayjs().format("DD/MM/YYYY HH:mm")} - ${stats.conversations} conversations - ${stats.users} users`,
+  // One failing account (e.g. revoked token) must not stop the others.
+  const settled = await Promise.allSettled(accounts.map((account) => syncAccount(account)));
+  const synced: { label: string; stats: AccountSyncStats }[] = [];
+  const failed: { label: string; code: string }[] = [];
+  settled.forEach((result, i) => {
+    const label = accountLabel(accounts[i]);
+    if (result.status === "fulfilled") synced.push({ label, stats: result.value });
+    else failed.push({ label, code: slackErrorCode(result.reason) });
   });
 
-  console.log({ ...stats, unread: totalUnread, tracked: trackedIds.length });
+  const unread = await refreshUnreadCounts(accounts);
 
-  await LocalStorage.setItem("conversations", JSON.stringify(conversations));
+  const totals = synced.reduce(
+    (acc, s) => ({ conversations: acc.conversations + s.stats.conversations, users: acc.users + s.stats.users }),
+    { conversations: 0, users: 0 },
+  );
+  const failedText = failed.map((f) => `${f.label} (${f.code})`).join(", ");
+  const time = dayjs().format("DD/MM/YYYY HH:mm");
 
-  if (environment.launchType === LaunchType.UserInitiated) {
-    await showHUD(`Slack sync - ${stats.conversations} conversations - ${stats.users} users - ${totalUnread} unread`, {
-      clearRootSearch: true,
-    });
+  let subtitle: string;
+  if (accounts.length === 1 && synced.length === 1) {
+    subtitle = `🕓 ${time} - ${totals.conversations} conversations - ${totals.users} users`;
+  } else {
+    const parts = synced.map((s) => `${s.label} ${s.stats.conversations}`).join(" · ");
+    subtitle = `🕓 ${time} - ${parts ? `${parts} conversations` : "sync failed"}${failed.length ? ` - ⚠️ ${failedText}` : ""}`;
+  }
+  await updateCommandMetadata({ subtitle });
+
+  console.log({ ...totals, unread: unread.totalUnread, tracked: unread.tracked, failed });
+
+  if (userInitiated) {
+    await showHUD(
+      `Slack sync - ${totals.conversations} conversations - ${totals.users} users - ${unread.totalUnread} unread${
+        failed.length ? ` - failed: ${failedText}` : ""
+      }`,
+      { clearRootSearch: true },
+    );
   }
 }

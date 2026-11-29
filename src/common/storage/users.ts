@@ -1,11 +1,11 @@
 import { LocalStorage } from "@raycast/api";
 import { UserInfo } from "../api/types";
 
-const KEY = "users";
+const keyFor = (teamId: string) => `users:${teamId}`;
 
-export async function loadUserDirectory(): Promise<Record<string, UserInfo>> {
+export async function loadUserDirectory(teamId: string): Promise<Record<string, UserInfo>> {
   try {
-    const json = await LocalStorage.getItem<string>(KEY);
+    const json = await LocalStorage.getItem<string>(keyFor(teamId));
     return json ? JSON.parse(json) : {};
   } catch (error) {
     console.error(error);
@@ -13,10 +13,14 @@ export async function loadUserDirectory(): Promise<Record<string, UserInfo>> {
   }
 }
 
-export async function saveUserDirectory(directory: Record<string, UserInfo>): Promise<void> {
+export async function saveUserDirectory(teamId: string, directory: Record<string, UserInfo>): Promise<void> {
   try {
-    await LocalStorage.setItem(KEY, JSON.stringify(directory));
+    await LocalStorage.setItem(keyFor(teamId), JSON.stringify(directory));
   } catch (error) {
     console.error(error);
   }
+}
+
+export async function removeUserDirectory(teamId: string): Promise<void> {
+  await LocalStorage.removeItem(keyFor(teamId));
 }

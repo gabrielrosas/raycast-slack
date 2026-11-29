@@ -1,22 +1,15 @@
-import {
-  Image,
-  List,
-  LocalStorage,
-  Color,
-  ActionPanel,
-  Action,
-  Icon,
-  closeMainWindow,
-  PopToRootType,
-} from "@raycast/api";
-import { runAppleScript } from "run-applescript";
+import { Image, List, Color, ActionPanel, Action, Icon, closeMainWindow, PopToRootType } from "@raycast/api";
 import { usePromise } from "@raycast/utils";
+import { Account, accountColor, accountLabel, convKey, resolveAccounts } from "../common/accounts";
 import { Conversation } from "../common/api/types";
 import { Tag, getTags, getConversationTags, toggleTagOnConversation } from "../common/storage/tags";
 import { getFollowed, toggleFollow, getIgnored, toggleIgnore } from "../common/storage/follows";
-import { openSlackUnreads } from "../common/slack";
+import { loadAllConversations, updateConversation } from "../common/storage/conversations";
+import { openConversation, openSlackUnreads } from "../common/slack";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { NoAccountsEmptyView } from "./no-accounts";
 import RangePicker from "./range-picker";
+import { useAccountErrorToast } from "./use-accounts";
 
 function normalize(text: string): string {
   return text
@@ -25,11 +18,12 @@ function normalize(text: string): string {
     .replace(/[\u0300-\u036f]/g, "");
 }
 
-function scoreMatch(query: string, conversation: Conversation, tagNames: string[]): number {
+/** `extraFields`: tag names and, with 2+ accounts, the workspace label (same weight as tags). */
+function scoreMatch(query: string, conversation: Conversation, extraFields: string[]): number {
   if (!query) return 0;
 
   const terms = normalize(query).split(/\s+/).filter(Boolean);
-  const fields = [conversation.name, conversation.topic || "", conversation.id, ...tagNames].map(normalize);
+  const fields = [conversation.name, conversation.topic || "", conversation.id, ...extraFields].map(normalize);
   const joined = fields.join(" ");
 
   let score = 0;
@@ -52,6 +46,7 @@ function scoreMatch(query: string, conversation: Conversation, tagNames: string[
 const FILTER_ALL = "all";
 const TYPE_PREFIX = "type:";
 const TAG_PREFIX = "tag:";
+const WORKSPACE_PREFIX = "ws:";
 
 /** Keys the type filter accepts. Most map 1:1 to a `Conversation["type"]`; `channels` groups both kinds. */
 export type TypeFilter = "im" | "mpim" | "channels" | "channel" | "private_channel";
@@ -90,32 +85,18 @@ function matchesFilter(conversation: Conversation, filter: string, convTags: Rec
     return entry ? entry.types.includes(conversation.type) : true;
   }
   if (filter.startsWith(TAG_PREFIX)) {
-    return (convTags[conversation.id] || []).includes(filter.slice(TAG_PREFIX.length));
+    return (convTags[convKey(conversation)] || []).includes(filter.slice(TAG_PREFIX.length));
+  }
+  if (filter.startsWith(WORKSPACE_PREFIX)) {
+    return conversation.teamId === filter.slice(WORKSPACE_PREFIX.length);
   }
   return true;
 }
 
-async function getConversations(): Promise<Record<string, Conversation>> {
-  try {
-    const conversationsJson = await LocalStorage.getItem<string>("conversations");
-    return (conversationsJson ? JSON.parse(conversationsJson) : {}) as Record<string, Conversation>;
-  } catch (error) {
-    console.error(error);
-    return {};
-  }
-}
-
-async function setLastUsed(conversation: Conversation, conversations: Record<string, Conversation>) {
-  conversations[conversation.id].lastUsed = Date.now();
-  conversations[conversation.id].unreadCount = 0;
-  await LocalStorage.setItem("conversations", JSON.stringify(conversations));
-  return conversations;
-}
-
-async function openConversation(conversation: Conversation) {
-  await runAppleScript(`do shell script "open '${conversation.url}'"`).then((res) => {
-    console.log("openConversation", res);
-  });
+async function loadListData() {
+  const accountsState = await resolveAccounts();
+  const conversations = await loadAllConversations(accountsState.accounts);
+  return { accountsState, conversations };
 }
 
 function MpimDetail({ conversation }: { conversation: Conversation }) {
@@ -125,6 +106,9 @@ function MpimDetail({ conversation }: { conversation: Conversation }) {
 
 type ConversationItemProps = {
   conversation: Conversation;
+  /** Set only when there are 2+ accounts: drives the workspace accessory and Open Unreads target. */
+  workspace?: Account;
+  account?: Account;
   showDetail: boolean;
   setShowDetail: (v: boolean) => void;
   convTags: Record<string, string[]>;
@@ -133,13 +117,15 @@ type ConversationItemProps = {
   isFollowed: boolean;
   isIgnored: boolean;
   onOpen: (conversation: Conversation, notClose?: boolean) => void;
-  onToggleTag: (conversationId: string, tagId: string) => void;
-  onToggleFollow: (conversationId: string) => void;
-  onToggleIgnore: (conversationId: string) => void;
+  onToggleTag: (key: string, tagId: string) => void;
+  onToggleFollow: (key: string) => void;
+  onToggleIgnore: (key: string) => void;
 };
 
 function ConversationItem({
   conversation,
+  workspace,
+  account,
   showDetail,
   setShowDetail,
   convTags,
@@ -152,6 +138,7 @@ function ConversationItem({
   onToggleFollow,
   onToggleIgnore,
 }: ConversationItemProps) {
+  const key = convKey(conversation);
   return (
     <List.Item
       title={conversation.type === "mpim" && conversation.topic ? conversation.topic : conversation.name}
@@ -169,10 +156,13 @@ function ConversationItem({
           : [
               ...(isFollowed ? [{ icon: { source: Icon.Eye, tintColor: Color.Green } }] : []),
               ...(isIgnored ? [{ icon: { source: Icon.EyeDisabled, tintColor: Color.SecondaryText } }] : []),
-              ...(convTags[conversation.id] || [])
+              ...(convTags[key] || [])
                 .map((id) => tagsById[id])
                 .filter(Boolean)
                 .map((tag) => ({ tag: { value: tag.name, color: tag.color } })),
+              ...(workspace
+                ? [{ tag: { value: accountLabel(workspace), color: accountColor(workspace) }, tooltip: "Workspace" }]
+                : []),
             ]
       }
       detail={showDetail && conversation.type === "mpim" ? <MpimDetail conversation={conversation} /> : undefined}
@@ -195,37 +185,40 @@ function ConversationItem({
             title={isFollowed ? "Unfollow" : "Follow"}
             icon={isFollowed ? Icon.EyeDisabled : Icon.Eye}
             shortcut={{ modifiers: ["opt"], key: "f" }}
-            onAction={() => onToggleFollow(conversation.id)}
+            onAction={() => onToggleFollow(key)}
           />
           <Action
             title={isIgnored ? "Unignore" : "Ignore"}
             icon={isIgnored ? Icon.Undo : Icon.XMarkCircle}
             shortcut={{ modifiers: ["opt"], key: "i" }}
-            onAction={() => onToggleIgnore(conversation.id)}
+            onAction={() => onToggleIgnore(key)}
           />
-          <Action.Push
-            title="Show Messages"
-            icon={Icon.Bubble}
-            shortcut={{ modifiers: ["opt"], key: "m" }}
-            target={
-              <RangePicker
-                channelId={conversation.id}
-                originalUrl={conversation.url}
-                channelName={conversation.name}
-                channelIsPrivate={conversation.type !== "channel"}
-              />
-            }
-          />
+          {account && (
+            <Action.Push
+              title="Show Messages"
+              icon={Icon.Bubble}
+              shortcut={{ modifiers: ["opt"], key: "m" }}
+              target={
+                <RangePicker
+                  account={account}
+                  channelId={conversation.id}
+                  originalUrl={conversation.url}
+                  channelName={conversation.name}
+                  channelIsPrivate={conversation.type !== "channel"}
+                />
+              }
+            />
+          )}
           {allTags.length > 0 && (
             <ActionPanel.Submenu title="Tags" icon={Icon.Tag} shortcut={{ modifiers: ["opt", "shift"], key: "t" }}>
               {allTags.map((tag) => {
-                const isActive = (convTags[conversation.id] || []).includes(tag.id);
+                const isActive = (convTags[key] || []).includes(tag.id);
                 return (
                   <Action
                     key={tag.id}
                     title={`${isActive ? "Remove" : "Add"} "${tag.name}"`}
                     icon={{ source: isActive ? Icon.CheckCircle : Icon.Circle, tintColor: tag.color }}
-                    onAction={() => onToggleTag(conversation.id, tag.id)}
+                    onAction={() => onToggleTag(key, tag.id)}
                   />
                 );
               })}
@@ -235,7 +228,7 @@ function ConversationItem({
             title="Open Unreads"
             icon={Icon.Tray}
             shortcut={{ modifiers: ["opt", "shift"], key: "a" }}
-            onAction={openSlackUnreads}
+            onAction={() => openSlackUnreads(workspace?.teamId)}
           />
         </ActionPanel>
       }
@@ -251,7 +244,7 @@ export type ConversationsListProps = {
 export default function ConversationsList({ initialType }: ConversationsListProps = {}) {
   const initialEntry = initialType ? CONVERSATION_TYPES.find((t) => t.value === initialType) : undefined;
 
-  const { data, isLoading } = usePromise(getConversations);
+  const { data, isLoading } = usePromise(loadListData);
   const [state, setState] = useState<Record<string, Conversation>>();
   const [search, setSearch] = useState("");
   const [showDetail, setShowDetail] = useState(false);
@@ -267,22 +260,28 @@ export default function ConversationsList({ initialType }: ConversationsListProp
     getIgnored().then(setIgnored);
   }, []);
 
-  const handlerOpenConversation = useCallback(
-    async (conversation: Conversation, notCloseMainWindow = false) => {
-      setState(await setLastUsed(conversation, state || {}));
-      await openConversation(conversation);
-      if (!notCloseMainWindow) {
-        closeMainWindow({ clearRootSearch: true, popToRootType: PopToRootType.Immediate });
-      } else {
-        closeMainWindow({ popToRootType: PopToRootType.Suspended });
-      }
-    },
-    [state, setState],
-  );
+  useAccountErrorToast(data?.accountsState);
+  const accounts = useMemo(() => data?.accountsState.accounts ?? [], [data]);
+  const accountsById = useMemo(() => new Map(accounts.map((a) => [a.teamId, a])), [accounts]);
+  const accountOrder = useMemo(() => new Map(accounts.map((a, i) => [a.teamId, i])), [accounts]);
+  const multiAccount = accounts.length >= 2;
+
+  const handlerOpenConversation = useCallback(async (conversation: Conversation, notCloseMainWindow = false) => {
+    const patch = { lastUsed: Date.now(), unreadCount: 0 };
+    const key = convKey(conversation);
+    setState((prev) => (prev && prev[key] ? { ...prev, [key]: { ...prev[key], ...patch } } : prev));
+    await updateConversation(conversation.teamId, conversation.id, patch);
+    await openConversation(conversation);
+    if (!notCloseMainWindow) {
+      closeMainWindow({ clearRootSearch: true, popToRootType: PopToRootType.Immediate });
+    } else {
+      closeMainWindow({ popToRootType: PopToRootType.Suspended });
+    }
+  }, []);
 
   useEffect(() => {
     if (data) {
-      setState(data);
+      setState(data.conversations);
     }
   }, [data]);
 
@@ -292,31 +291,38 @@ export default function ConversationsList({ initialType }: ConversationsListProp
     return map;
   }, [allTags]);
 
-  const getTagNames = useCallback(
-    (conversationId: string) => (convTags[conversationId] || []).map((id) => tagsById[id]?.name).filter(Boolean),
-    [convTags, tagsById],
+  const getSearchExtras = useCallback(
+    (conversation: Conversation) => {
+      const tagNames = (convTags[convKey(conversation)] || []).map((id) => tagsById[id]?.name).filter(Boolean);
+      const account = multiAccount ? accountsById.get(conversation.teamId) : undefined;
+      return account ? [...tagNames, accountLabel(account)] : tagNames;
+    },
+    [convTags, tagsById, multiAccount, accountsById],
   );
 
-  const handleToggleTag = useCallback(async (conversationId: string, tagId: string) => {
-    setConvTags(await toggleTagOnConversation(conversationId, tagId));
+  const handleToggleTag = useCallback(async (key: string, tagId: string) => {
+    setConvTags(await toggleTagOnConversation(key, tagId));
   }, []);
 
-  const handleToggleFollow = useCallback(async (conversationId: string) => {
-    setFollowed(await toggleFollow(conversationId));
+  const handleToggleFollow = useCallback(async (key: string) => {
+    setFollowed(await toggleFollow(key));
   }, []);
 
-  const handleToggleIgnore = useCallback(async (conversationId: string) => {
-    setIgnored(await toggleIgnore(conversationId));
+  const handleToggleIgnore = useCallback(async (key: string) => {
+    setIgnored(await toggleIgnore(key));
   }, []);
 
   const conversations = useMemo(() => {
     if (!state) return null;
 
+    // lastUsed is an absolute timestamp, so workspaces interleave naturally.
+    // Stable tie-break: primary account first, then name.
     const all = Object.values(state).sort((a, b) => {
-      if (!a.lastUsed && !b.lastUsed) return 0;
-      if (!a.lastUsed) return 1;
-      if (!b.lastUsed) return -1;
-      return b.lastUsed - a.lastUsed;
+      if (a.lastUsed && b.lastUsed && a.lastUsed !== b.lastUsed) return b.lastUsed - a.lastUsed;
+      if (a.lastUsed && !b.lastUsed) return -1;
+      if (!a.lastUsed && b.lastUsed) return 1;
+      const order = (accountOrder.get(a.teamId) ?? 0) - (accountOrder.get(b.teamId) ?? 0);
+      return order !== 0 ? order : a.name.localeCompare(b.name);
     });
 
     const filtered = all.filter((c) => matchesFilter(c, filter, convTags));
@@ -324,11 +330,11 @@ export default function ConversationsList({ initialType }: ConversationsListProp
     if (!search) return filtered;
 
     return filtered
-      .map((c) => ({ conversation: c, score: scoreMatch(search, c, getTagNames(c.id)) }))
+      .map((c) => ({ conversation: c, score: scoreMatch(search, c, getSearchExtras(c)) }))
       .filter((r) => r.score > 0)
-      .sort((a, b) => b.score - a.score)
+      .sort((a, b) => b.score - a.score || (b.conversation.lastUsed || 0) - (a.conversation.lastUsed || 0))
       .map((r) => r.conversation);
-  }, [state, search, getTagNames, filter, convTags]);
+  }, [state, search, getSearchExtras, filter, convTags, accountOrder]);
 
   return (
     <List
@@ -350,6 +356,18 @@ export default function ConversationsList({ initialType }: ConversationsListProp
               />
             ))}
           </List.Dropdown.Section>
+          {multiAccount && (
+            <List.Dropdown.Section title="Workspace">
+              {accounts.map((account) => (
+                <List.Dropdown.Item
+                  key={account.teamId}
+                  title={accountLabel(account)}
+                  value={`${WORKSPACE_PREFIX}${account.teamId}`}
+                  icon={{ source: Icon.Building, tintColor: accountColor(account) }}
+                />
+              ))}
+            </List.Dropdown.Section>
+          )}
           {allTags && allTags.length > 0 && (
             <List.Dropdown.Section title="Tags">
               {allTags.map((tag) => (
@@ -367,22 +385,27 @@ export default function ConversationsList({ initialType }: ConversationsListProp
     >
       {conversations?.map((conversation) => (
         <ConversationItem
-          key={conversation.id}
+          key={convKey(conversation)}
           conversation={conversation}
+          account={accountsById.get(conversation.teamId)}
+          workspace={multiAccount ? accountsById.get(conversation.teamId) : undefined}
           showDetail={showDetail}
           setShowDetail={setShowDetail}
           convTags={convTags}
           tagsById={tagsById}
           allTags={allTags || []}
-          isFollowed={followed.includes(conversation.id)}
-          isIgnored={ignored.includes(conversation.id)}
+          isFollowed={followed.includes(convKey(conversation))}
+          isIgnored={ignored.includes(convKey(conversation))}
           onOpen={handlerOpenConversation}
           onToggleTag={handleToggleTag}
           onToggleFollow={handleToggleFollow}
           onToggleIgnore={handleToggleIgnore}
         />
       ))}
-      {!isLoading && conversations?.length === 0 && (
+      {!isLoading && data && accounts.length === 0 && (
+        <NoAccountsEmptyView primaryError={data.accountsState.primaryError} />
+      )}
+      {!isLoading && accounts.length > 0 && conversations?.length === 0 && (
         <List.EmptyView
           icon={Icon.MagnifyingGlass}
           title="No Conversations Found"

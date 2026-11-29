@@ -53,7 +53,7 @@ function renderMessage(
   m: SlackMessage,
   users: Record<string, UserInfo>,
   userResolver: (id: string) => string | undefined,
-  options: { showThreadIndicator?: boolean; channelId?: string; workspaceUrl?: string } = {},
+  options: { showThreadIndicator?: boolean; channelId?: string; workspaceUrl?: string; teamId?: string } = {},
 ): string {
   const author = authorName(m, users);
   const avatar = authorAvatar(m, users);
@@ -69,7 +69,7 @@ function renderMessage(
     const label = `💬 ${m.reply_count} respostas`;
     if (options.workspaceUrl && options.channelId) {
       const permalink = messagePermalink(options.workspaceUrl, options.channelId, m.ts);
-      const quicklink = showMessagesQuicklink(permalink);
+      const quicklink = showMessagesQuicklink(permalink, options.teamId);
       headerExtra = ` · [${label}](${quicklink})`;
     } else {
       headerExtra = ` · ${label}`;
@@ -91,6 +91,8 @@ export type BuildThreadInput = {
   users: Record<string, UserInfo>;
   channelId?: string;
   workspaceUrl?: string;
+  /** Workspace of the conversation. Goes into the thread quicklinks so they reopen in the same account. */
+  teamId?: string;
 };
 
 export function buildThreadMarkdown({
@@ -101,6 +103,7 @@ export function buildThreadMarkdown({
   users,
   channelId,
   workspaceUrl,
+  teamId,
 }: BuildThreadInput): string {
   const visible = messages.filter((m) => !m.subtype || !SKIP_SUBTYPES.has(m.subtype));
   const userResolver = (id: string) => users[id]?.name;
@@ -119,7 +122,7 @@ export function buildThreadMarkdown({
   ].join("\n");
 
   const body = visible
-    .map((m) => renderMessage(m, users, userResolver, { channelId, workspaceUrl }))
+    .map((m) => renderMessage(m, users, userResolver, { channelId, workspaceUrl, teamId }))
     .join("\n\n---\n\n");
 
   return `${header}${body}\n`;
@@ -135,6 +138,8 @@ export type BuildChannelInput = {
   truncated: boolean;
   channelId?: string;
   workspaceUrl?: string;
+  /** Workspace of the conversation. Goes into the thread quicklinks so they reopen in the same account. */
+  teamId?: string;
 };
 
 export function buildChannelMarkdown({
@@ -147,6 +152,7 @@ export function buildChannelMarkdown({
   truncated,
   channelId,
   workspaceUrl,
+  teamId,
 }: BuildChannelInput): string {
   const visible = messages
     .filter((m) => !m.subtype || !SKIP_SUBTYPES.has(m.subtype))
@@ -170,7 +176,7 @@ export function buildChannelMarkdown({
   const header = headerLines.join("\n");
 
   const body = visible
-    .map((m) => renderMessage(m, users, userResolver, { showThreadIndicator: true, channelId, workspaceUrl }))
+    .map((m) => renderMessage(m, users, userResolver, { showThreadIndicator: true, channelId, workspaceUrl, teamId }))
     .join("\n\n---\n\n");
 
   return `${header}${body}\n`;

@@ -1,4 +1,6 @@
 import { dayjs } from "../config/dayjs";
+import { getAccountClient } from "./accounts";
+import type { Account } from "./accounts/types";
 import { getChannelLastRead } from "./api/conversations";
 
 export type RangeType = "today" | "24h" | "7d" | "30d" | "unread" | "custom";
@@ -26,6 +28,7 @@ export function rangeLabelFor(type: RangeType, oldest?: string, latest?: string)
 }
 
 export async function computeRange(
+  account: Account,
   type: RangeType,
   channelId: string,
   oldestDate?: Date,
@@ -41,7 +44,7 @@ export async function computeRange(
     case "30d":
       return { oldest: String(dayjs().subtract(30, "day").unix()) };
     case "unread": {
-      const lastRead = await getChannelLastRead(channelId);
+      const lastRead = await getChannelLastRead(await getAccountClient(account), channelId);
       return lastRead ? { oldest: lastRead } : {};
     }
     case "custom":

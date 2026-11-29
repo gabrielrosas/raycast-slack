@@ -59,6 +59,8 @@ export type SlackMessage = {
 
 export type Conversation = {
   id: string;
+  /** Workspace (account) this conversation was synced from. */
+  teamId: string;
   url: string;
   name: string;
   type: "im" | "mpim" | "channel" | "private_channel";
