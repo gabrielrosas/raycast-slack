@@ -1,12 +1,14 @@
 import { Action, ActionPanel, Form, Icon, List, Toast, showToast, useNavigation } from "@raycast/api";
 import { useState } from "react";
 import { dayjs } from "../config/dayjs";
+import type { Account } from "../common/accounts/types";
 import { SlackApiError } from "../common/api/client";
 import { fetchAndBuildChannel } from "../common/flows";
 import { RangeType, computeRange, rangeLabelFor } from "../common/range";
 import MessagesDetail from "./messages-detail";
 
 type Props = {
+  account: Account;
   channelId: string;
   originalUrl: string;
   channelName?: string;
@@ -29,16 +31,24 @@ const PRESETS: { value: Exclude<RangeType, "custom">; title: string; subtitle: s
   { value: "30d", title: "Últimos 30 dias", subtitle: "1 mês", icon: Icon.Calendar },
 ];
 
-export default function RangePicker({ channelId, originalUrl, channelName, channelIsPrivate }: Props) {
+export default function RangePicker({ account, channelId, originalUrl, channelName, channelIsPrivate }: Props) {
   const { push } = useNavigation();
   const [isFetching, setIsFetching] = useState(false);
 
   const run = async (type: RangeType, oldestDate?: Date, latestDate?: Date) => {
     setIsFetching(true);
     try {
-      const range = await computeRange(type, channelId, oldestDate, latestDate);
+      const range = await computeRange(account, type, channelId, oldestDate, latestDate);
       const label = rangeLabelFor(type, range.oldest, range.latest);
-      const result = await fetchAndBuildChannel(channelId, range, label, originalUrl, channelName, channelIsPrivate);
+      const result = await fetchAndBuildChannel(
+        account,
+        channelId,
+        range,
+        label,
+        originalUrl,
+        channelName,
+        channelIsPrivate,
+      );
 
       if (result.truncated) {
         await showToast({
@@ -52,9 +62,9 @@ export default function RangePicker({ channelId, originalUrl, channelName, chann
       push(
         <MessagesDetail
           markdown={result.markdown}
-          filenameStem={`slack-${channelId}-${summaryKey}`}
+          filenameStem={`slack-${account.teamId}-${channelId}-${summaryKey}`}
           summaryKey={summaryKey}
-          channelId={channelId}
+          channelId={`${account.teamId}-${channelId}`}
         />,
       );
     } catch (error) {
