@@ -1,7 +1,6 @@
 import {
   Image,
   List,
-  LocalStorage,
   Color,
   ActionPanel,
   Action,
@@ -12,112 +11,152 @@ import {
   showToast,
   Toast,
 } from "@raycast/api";
-import { runAppleScript } from "run-applescript";
 import { usePromise } from "@raycast/utils";
+import {
+  Account,
+  accountColor,
+  accountLabel,
+  convKey,
+  findAccountByDomain,
+  makeConvKey,
+  resolveAccounts,
+} from "./common/accounts";
 import { Conversation } from "./common/api/types";
-import { getConversationUnreadCount } from "./common/api/conversations";
-import { toggleIgnore, toggleFollow, getFollowed, getIgnored, getTrackedIds } from "./common/storage/follows";
-import { openSlackUnreads } from "./common/slack";
+import { parseSlackMessageUrl } from "./common/slack-url";
+import { loadAllConversations, updateConversations } from "./common/storage/conversations";
+import { toggleIgnore, toggleFollow, getFollowed, MAX_TRACKED } from "./common/storage/follows";
+import { openConversation, openSlackUnreads } from "./common/slack";
+import { refreshUnreadCounts } from "./common/unread";
+import { NoAccountsEmptyView } from "./components/no-accounts";
+import { useAccountErrorToast } from "./components/use-accounts";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-async function loadConversations(): Promise<Record<string, Conversation>> {
-  try {
-    const json = await LocalStorage.getItem<string>("conversations");
-    return (json ? JSON.parse(json) : {}) as Record<string, Conversation>;
-  } catch (error) {
-    console.error(error);
-    return {};
-  }
+async function loadData() {
+  const accountsState = await resolveAccounts();
+  const conversations = await loadAllConversations(accountsState.accounts);
+  return { accountsState, conversations };
 }
 
-async function openConversation(conversation: Conversation) {
-  await runAppleScript(`do shell script "open '${conversation.url}'"`);
+type ClipboardMatch = { key: string } | { error: string };
+
+/**
+ * Clipboard → conversation key. Accepts a Slack URL (account by subdomain) or a bare ID
+ * (looked up in every account; ambiguous when it exists in more than one).
+ */
+function matchClipboard(
+  text: string | undefined,
+  accounts: Account[],
+  conversations: Record<string, Conversation>,
+): ClipboardMatch {
+  const parsed = parseSlackMessageUrl(text);
+  if (!parsed) return { error: "Invalid conversation ID" };
+
+  const byDomain = findAccountByDomain(accounts, parsed.workspace);
+  if (byDomain) {
+    const key = makeConvKey(byDomain.teamId, parsed.channelId);
+    return conversations[key] ? { key } : { error: "Invalid conversation ID" };
+  }
+
+  const keys = accounts.map((a) => makeConvKey(a.teamId, parsed.channelId)).filter((key) => conversations[key]);
+  if (keys.length === 0) return { error: "Invalid conversation ID" };
+  if (keys.length > 1) return { error: "ID ambíguo: cole a URL" };
+  return { key: keys[0] };
 }
 
 export default function Command() {
-  const { data, isLoading } = usePromise(loadConversations);
+  const { data, isLoading } = usePromise(loadData);
   const [state, setState] = useState<Record<string, Conversation>>();
   const [followed, setFollowed] = useState<string[]>([]);
 
+  useAccountErrorToast(data?.accountsState);
+  const accounts = useMemo(() => data?.accountsState.accounts ?? [], [data]);
+  const accountsById = useMemo(() => new Map(accounts.map((a) => [a.teamId, a])), [accounts]);
+  const multiAccount = accounts.length >= 2;
+
   useEffect(() => {
-    if (data) setState(data);
+    if (data) setState(data.conversations);
     getFollowed().then(setFollowed);
   }, [data]);
 
   const [isRefreshing, setIsRefreshing] = useState(false);
 
+  const patchState = useCallback((keys: string[], patch: Partial<Conversation>) => {
+    setState((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev };
+      for (const key of keys) if (next[key]) next[key] = { ...next[key], ...patch };
+      return next;
+    });
+  }, []);
+
   const handleRefresh = useCallback(async () => {
-    if (!state) return;
+    if (accounts.length === 0) return;
     setIsRefreshing(true);
-    const [followedIds, ignoredIds] = await Promise.all([getFollowed(), getIgnored()]);
-    const trackedIds = getTrackedIds(state, followedIds, ignoredIds);
-
-    const results = await Promise.all(
-      trackedIds.map(async (id) => {
-        const info = await getConversationUnreadCount(id);
-        return { id, info };
-      }),
-    );
-
-    for (const { id, info } of results) {
-      if (!info || !state[id]) continue;
-      state[id].unreadCount = info.unreadCount;
+    try {
+      const result = await refreshUnreadCounts(accounts);
+      setState(result.conversations);
+    } finally {
+      setIsRefreshing(false);
     }
-
-    await LocalStorage.setItem("conversations", JSON.stringify(state));
-    setState({ ...state });
-    setIsRefreshing(false);
-  }, [state]);
+  }, [accounts]);
 
   const handleFollowFromClipboard = useCallback(async () => {
-    const text = await Clipboard.readText();
-    const id = text?.trim();
-    if (!id || !state?.[id]) {
-      await showToast({ style: Toast.Style.Failure, title: "Invalid conversation ID" });
+    if (!state) return;
+    const match = matchClipboard(await Clipboard.readText(), accounts, state);
+    if ("error" in match) {
+      await showToast({ style: Toast.Style.Failure, title: match.error });
       return;
     }
-    if (followed.includes(id)) {
-      await showToast({ style: Toast.Style.Failure, title: "Already following", message: state[id].name });
+    const conversation = state[match.key];
+    if (followed.includes(match.key)) {
+      await showToast({ style: Toast.Style.Failure, title: "Already following", message: conversation.name });
       return;
     }
-    setFollowed(await toggleFollow(id));
-    await showToast({ style: Toast.Style.Success, title: "Following", message: state[id].name });
-  }, [state, followed]);
+    if (followed.length >= MAX_TRACKED) {
+      await showToast({ style: Toast.Style.Failure, title: `Limit of ${MAX_TRACKED} followed conversations reached` });
+      return;
+    }
+    setFollowed(await toggleFollow(match.key));
+    await showToast({ style: Toast.Style.Success, title: "Following", message: conversation.name });
+  }, [state, followed, accounts]);
 
   const handleOpen = useCallback(
     async (conversation: Conversation) => {
-      if (state) {
-        state[conversation.id].unreadCount = 0;
-        state[conversation.id].lastUsed = Date.now();
-        await LocalStorage.setItem("conversations", JSON.stringify(state));
-        setState({ ...state });
-      }
+      const patch = { unreadCount: 0, lastUsed: Date.now() };
+      patchState([convKey(conversation)], patch);
+      await updateConversations([{ teamId: conversation.teamId, id: conversation.id, patch }]);
       await openConversation(conversation);
       closeMainWindow({ clearRootSearch: true, popToRootType: PopToRootType.Immediate });
     },
-    [state],
+    [patchState],
   );
 
   const handleMarkAsRead = useCallback(
-    async (conversationId: string) => {
-      if (state) {
-        state[conversationId].unreadCount = 0;
-        await LocalStorage.setItem("conversations", JSON.stringify(state));
-        setState({ ...state });
-      }
+    async (conversation: Conversation) => {
+      patchState([convKey(conversation)], { unreadCount: 0 });
+      await updateConversations([{ teamId: conversation.teamId, id: conversation.id, patch: { unreadCount: 0 } }]);
     },
-    [state],
+    [patchState],
   );
 
   const handleMarkAllRead = useCallback(async () => {
-    if (state) {
-      for (const conv of Object.values(state)) {
-        conv.unreadCount = 0;
-      }
-      await LocalStorage.setItem("conversations", JSON.stringify(state));
-      setState({ ...state });
-    }
-  }, [state]);
+    if (!state) return;
+    const unread = Object.values(state).filter((c) => (c.unreadCount || 0) > 0);
+    patchState(unread.map(convKey), { unreadCount: 0 });
+    await updateConversations(unread.map((c) => ({ teamId: c.teamId, id: c.id, patch: { unreadCount: 0 } })));
+  }, [state, patchState]);
+
+  const handleToggleFollow = useCallback(async (conversation: Conversation) => {
+    setFollowed(await toggleFollow(convKey(conversation)));
+  }, []);
+
+  const handleToggleIgnore = useCallback(
+    async (conversation: Conversation) => {
+      await toggleIgnore(convKey(conversation));
+      await handleMarkAsRead(conversation);
+    },
+    [handleMarkAsRead],
+  );
 
   const { followedConvs, unreadConvs } = useMemo(() => {
     if (!state) return { followedConvs: [], unreadConvs: [] };
@@ -126,11 +165,11 @@ export default function Command() {
     const all = Object.values(state);
 
     const followedConvs = all
-      .filter((c) => followedSet.has(c.id))
+      .filter((c) => followedSet.has(convKey(c)))
       .sort((a, b) => (b.unreadCount || 0) - (a.unreadCount || 0));
 
     const unreadConvs = all
-      .filter((c) => !followedSet.has(c.id) && (c.unreadCount || 0) > 0)
+      .filter((c) => !followedSet.has(convKey(c)) && (c.unreadCount || 0) > 0)
       .sort((a, b) => (b.unreadCount || 0) - (a.unreadCount || 0));
 
     return { followedConvs, unreadConvs };
@@ -138,9 +177,28 @@ export default function Command() {
 
   const isEmpty = followedConvs.length === 0 && unreadConvs.length === 0;
 
+  const renderItem = (conversation: Conversation, isFollowed: boolean) => (
+    <UnreadItem
+      key={convKey(conversation)}
+      conversation={conversation}
+      workspace={multiAccount ? accountsById.get(conversation.teamId) : undefined}
+      isFollowed={isFollowed}
+      onOpen={handleOpen}
+      onMarkAsRead={handleMarkAsRead}
+      onMarkAllRead={handleMarkAllRead}
+      onToggleFollow={handleToggleFollow}
+      onToggleIgnore={handleToggleIgnore}
+      onRefresh={handleRefresh}
+      onFollowFromClipboard={handleFollowFromClipboard}
+    />
+  );
+
   return (
     <List isLoading={isLoading || isRefreshing} searchBarPlaceholder="Search unread conversations...">
-      {isEmpty && (
+      {!isLoading && data && accounts.length === 0 && (
+        <NoAccountsEmptyView primaryError={data.accountsState.primaryError} />
+      )}
+      {accounts.length > 0 && isEmpty && (
         <List.EmptyView
           title="Nenhuma conversa não lida"
           description="Tudo em dia!"
@@ -162,55 +220,17 @@ export default function Command() {
                 title="Open Unreads"
                 icon={Icon.Tray}
                 shortcut={{ modifiers: ["opt", "shift"], key: "a" }}
-                onAction={openSlackUnreads}
+                onAction={() => openSlackUnreads()}
               />
             </ActionPanel>
           }
         />
       )}
       {followedConvs.length > 0 && (
-        <List.Section title="Following">
-          {followedConvs.map((conversation) => (
-            <UnreadItem
-              key={conversation.id}
-              conversation={conversation}
-              isFollowed={true}
-              followed={followed}
-              onOpen={handleOpen}
-              onMarkAsRead={handleMarkAsRead}
-              onMarkAllRead={handleMarkAllRead}
-              onToggleFollow={async (id) => setFollowed(await toggleFollow(id))}
-              onToggleIgnore={async (id) => {
-                await toggleIgnore(id);
-                await handleMarkAsRead(id);
-              }}
-              onRefresh={handleRefresh}
-              onFollowFromClipboard={handleFollowFromClipboard}
-            />
-          ))}
-        </List.Section>
+        <List.Section title="Following">{followedConvs.map((c) => renderItem(c, true))}</List.Section>
       )}
       {unreadConvs.length > 0 && (
-        <List.Section title="Unread">
-          {unreadConvs.map((conversation) => (
-            <UnreadItem
-              key={conversation.id}
-              conversation={conversation}
-              isFollowed={false}
-              followed={followed}
-              onOpen={handleOpen}
-              onMarkAsRead={handleMarkAsRead}
-              onMarkAllRead={handleMarkAllRead}
-              onToggleFollow={async (id) => setFollowed(await toggleFollow(id))}
-              onToggleIgnore={async (id) => {
-                await toggleIgnore(id);
-                await handleMarkAsRead(id);
-              }}
-              onRefresh={handleRefresh}
-              onFollowFromClipboard={handleFollowFromClipboard}
-            />
-          ))}
-        </List.Section>
+        <List.Section title="Unread">{unreadConvs.map((c) => renderItem(c, false))}</List.Section>
       )}
     </List>
   );
@@ -218,19 +238,21 @@ export default function Command() {
 
 type UnreadItemProps = {
   conversation: Conversation;
+  /** Set only when there are 2+ accounts. */
+  workspace?: Account;
   isFollowed: boolean;
-  followed: string[];
   onOpen: (conversation: Conversation) => void;
-  onMarkAsRead: (id: string) => void;
+  onMarkAsRead: (conversation: Conversation) => void;
   onMarkAllRead: () => void;
-  onToggleFollow: (id: string) => void;
-  onToggleIgnore: (id: string) => void;
+  onToggleFollow: (conversation: Conversation) => void;
+  onToggleIgnore: (conversation: Conversation) => void;
   onRefresh: () => void;
   onFollowFromClipboard: () => void;
 };
 
 function UnreadItem({
   conversation,
+  workspace,
   isFollowed,
   onOpen,
   onMarkAsRead,
@@ -256,6 +278,9 @@ function UnreadItem({
       accessories={[
         ...(count > 0 ? [{ text: { value: `${count}`, color: Color.Red } }] : [{ text: "0" }]),
         ...(isFollowed ? [{ icon: { source: Icon.Eye, tintColor: Color.Green } }] : []),
+        ...(workspace
+          ? [{ tag: { value: accountLabel(workspace), color: accountColor(workspace) }, tooltip: "Workspace" }]
+          : []),
       ]}
       actions={
         <ActionPanel>
@@ -264,7 +289,7 @@ function UnreadItem({
             title="Mark as Read"
             icon={Icon.Check}
             shortcut={{ modifiers: ["opt"], key: "r" }}
-            onAction={() => onMarkAsRead(conversation.id)}
+            onAction={() => onMarkAsRead(conversation)}
           />
           <Action
             title="Mark All as Read"
@@ -276,13 +301,13 @@ function UnreadItem({
             title={isFollowed ? "Unfollow" : "Follow"}
             icon={isFollowed ? Icon.EyeDisabled : Icon.Eye}
             shortcut={{ modifiers: ["opt"], key: "f" }}
-            onAction={() => onToggleFollow(conversation.id)}
+            onAction={() => onToggleFollow(conversation)}
           />
           <Action
             title="Ignore"
             icon={Icon.XMarkCircle}
             shortcut={{ modifiers: ["opt"], key: "i" }}
-            onAction={() => onToggleIgnore(conversation.id)}
+            onAction={() => onToggleIgnore(conversation)}
           />
           <Action
             title="Refresh"
@@ -300,7 +325,7 @@ function UnreadItem({
             title="Open Unreads"
             icon={Icon.Tray}
             shortcut={{ modifiers: ["opt", "shift"], key: "a" }}
-            onAction={openSlackUnreads}
+            onAction={() => openSlackUnreads(workspace?.teamId)}
           />
         </ActionPanel>
       }
