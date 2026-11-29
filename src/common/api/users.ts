@@ -1,4 +1,4 @@
-import { slackAxios } from "./client";
+import { slackAxios, SlackApiError, SlackClient } from "./client";
 import { UserInfo } from "./types";
 
 type RawUser = {
@@ -42,6 +42,35 @@ export async function getCurrentUser(): Promise<{ id: string; name: string; team
     id: response.data.user_id,
     name: response.data.user,
     team_id: response.data.team_id,
+    url: response.data.url,
+  };
+}
+
+export type AuthTestResult = {
+  userId: string;
+  userName: string;
+  teamId: string;
+  teamName: string;
+  url: string;
+};
+
+/** `auth.test` for a given client. Throws `SlackApiError` when the token is rejected. */
+export async function authTest(client: SlackClient): Promise<AuthTestResult> {
+  const response = await client.get<{
+    ok: boolean;
+    error?: string;
+    user_id: string;
+    user: string;
+    team_id: string;
+    team: string;
+    url: string;
+  }>("/auth.test");
+  if (!response.data.ok) throw new SlackApiError(response.data.error ?? "unknown_error");
+  return {
+    userId: response.data.user_id,
+    userName: response.data.user,
+    teamId: response.data.team_id,
+    teamName: response.data.team,
     url: response.data.url,
   };
 }
