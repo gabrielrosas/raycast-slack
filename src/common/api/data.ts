@@ -43,6 +43,7 @@ export async function getData(lastData: Record<string, Conversation> = {}, curre
         ...acc,
         [conversation.id]: {
           id: conversation.id,
+          teamId: conversation.context_team_id,
           url: baseUrl,
           name: user.name,
           type: "im",
@@ -59,6 +60,7 @@ export async function getData(lastData: Record<string, Conversation> = {}, curre
         ...acc,
         [conversation.id]: {
           id: conversation.id,
+          teamId: conversation.context_team_id,
           url: baseUrl,
           name: conversation.name_normalized!,
           type: conversation.is_private ? "private_channel" : "channel",
@@ -75,6 +77,7 @@ export async function getData(lastData: Record<string, Conversation> = {}, curre
         ...acc,
         [conversation.id]: {
           id: conversation.id,
+          teamId: conversation.context_team_id,
           url: baseUrl,
           name: formatMembers(conversation.name_normalized!),
           type: "mpim",
