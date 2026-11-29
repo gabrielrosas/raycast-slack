@@ -17,7 +17,3 @@ export function parseConvKey(key: string): ConvRef | null {
   if (idx <= 0 || idx === key.length - 1) return null;
   return { teamId: key.slice(0, idx), id: key.slice(idx + 1) };
 }
-
-export function isConvKey(key: string): boolean {
-  return parseConvKey(key) !== null;
-}
