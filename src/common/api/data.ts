@@ -1,10 +1,25 @@
 import { Icon } from "@raycast/api";
+import type { Account } from "../accounts/types";
+import { SlackClient } from "./client";
 import { getConversations } from "./conversations";
 import { buildUserDirectory, getUsers } from "./users";
 import { Conversation, UserInfo } from "./types";
 
-export async function getData(lastData: Record<string, Conversation> = {}, currentUserId?: string) {
-  const [conversations, users] = await Promise.all([getConversations(), getUsers()]);
+export function conversationDeepLink(teamId: string, conversationId: string): string {
+  return `slack://channel?team=${teamId}&id=${conversationId}`;
+}
+
+/**
+ * Fetches conversations + users of one account and formats them, keeping `lastUsed`
+ * and `unreadCount` from the previous cache of the same account.
+ */
+export async function getData(
+  client: SlackClient,
+  account: Pick<Account, "teamId" | "userId">,
+  lastData: Record<string, Conversation> = {},
+) {
+  const [conversations, users] = await Promise.all([getConversations(client), getUsers(client)]);
+  const currentUserId = account.userId;
 
   const userDirectory = buildUserDirectory(users);
   const byNickname: Record<string, UserInfo> = {};
@@ -28,69 +43,41 @@ export async function getData(lastData: Record<string, Conversation> = {}, curre
     return name_normalized;
   };
 
-  const conversationsFormat = conversations.reduce<Record<string, Conversation>>((acc, conversation) => {
-    if (conversation.is_user_deleted) return acc;
+  const conversationsFormat: Record<string, Conversation> = {};
+  for (const conversation of conversations) {
+    if (conversation.is_user_deleted) continue;
 
-    const baseUrl = `slack://channel?team=${conversation.context_team_id}&id=${conversation.id}`;
-    const lastUsed = lastData[conversation.id]?.lastUsed || null;
-    const topic = conversation.topic?.value || undefined;
-    const unreadCount = lastData[conversation.id]?.unreadCount ?? 0;
+    // The account's team, not `context_team_id`: in Slack Connect / Enterprise Grid they can differ,
+    // and the desktop app needs the workspace the user is signed in to.
+    const base = {
+      id: conversation.id,
+      teamId: account.teamId,
+      url: conversationDeepLink(account.teamId, conversation.id),
+      lastUsed: lastData[conversation.id]?.lastUsed || null,
+      topic: conversation.topic?.value || undefined,
+      unreadCount: lastData[conversation.id]?.unreadCount ?? 0,
+    };
 
     if (conversation.is_im) {
       const user = userDirectory[conversation.user!];
-      if (!user) return acc;
-      return {
-        ...acc,
-        [conversation.id]: {
-          id: conversation.id,
-          teamId: conversation.context_team_id,
-          url: baseUrl,
-          name: user.name,
-          type: "im",
-          image: user.image,
-          lastUsed,
-          topic,
-          unreadCount,
-        },
+      if (!user) continue;
+      conversationsFormat[conversation.id] = { ...base, name: user.name, type: "im", image: user.image };
+    } else if (conversation.is_channel && !conversation.is_mpim) {
+      conversationsFormat[conversation.id] = {
+        ...base,
+        name: conversation.name_normalized!,
+        type: conversation.is_private ? "private_channel" : "channel",
+        image: conversation.is_private ? Icon.Lock : Icon.Hashtag,
+      };
+    } else if (conversation.is_mpim) {
+      conversationsFormat[conversation.id] = {
+        ...base,
+        name: formatMembers(conversation.name_normalized!),
+        type: "mpim",
+        image: Icon.TwoPeople,
       };
     }
-
-    if (conversation.is_channel && !conversation.is_mpim) {
-      return {
-        ...acc,
-        [conversation.id]: {
-          id: conversation.id,
-          teamId: conversation.context_team_id,
-          url: baseUrl,
-          name: conversation.name_normalized!,
-          type: conversation.is_private ? "private_channel" : "channel",
-          image: conversation.is_private ? Icon.Lock : Icon.Hashtag,
-          lastUsed,
-          topic,
-          unreadCount,
-        },
-      };
-    }
-
-    if (conversation.is_mpim) {
-      return {
-        ...acc,
-        [conversation.id]: {
-          id: conversation.id,
-          teamId: conversation.context_team_id,
-          url: baseUrl,
-          name: formatMembers(conversation.name_normalized!),
-          type: "mpim",
-          image: Icon.TwoPeople,
-          lastUsed,
-          topic,
-          unreadCount,
-        },
-      };
-    }
-
-    return acc;
-  }, {});
+  }
 
   return {
     stats: {

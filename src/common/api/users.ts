@@ -1,4 +1,4 @@
-import { slackAxios, SlackApiError, SlackClient } from "./client";
+import { SlackApiError, SlackClient } from "./client";
 import { UserInfo } from "./types";
 
 type RawUser = {
@@ -14,36 +14,22 @@ type RawUser = {
 
 type GetUsersResponse = {
   ok: boolean;
-  members: RawUser[];
-  response_metadata: { next_cursor?: string };
+  error?: string;
+  members?: RawUser[];
+  response_metadata?: { next_cursor?: string };
 };
 
-export async function getUsers(cursor?: string): Promise<RawUser[]> {
-  console.log("getUsers", cursor || "start");
-  const response = await slackAxios.get<GetUsersResponse>("/users.list", {
-    params: { limit: 1000, cursor },
-  });
-
-  if (response.data.response_metadata.next_cursor) {
-    return [...response.data.members, ...(await getUsers(response.data.response_metadata.next_cursor))];
-  }
-  return response.data.members;
-}
-
-export async function getCurrentUser(): Promise<{ id: string; name: string; team_id: string; url: string }> {
-  const response = await slackAxios.get<{
-    ok: boolean;
-    user_id: string;
-    user: string;
-    team_id: string;
-    url: string;
-  }>("/auth.test");
-  return {
-    id: response.data.user_id,
-    name: response.data.user,
-    team_id: response.data.team_id,
-    url: response.data.url,
-  };
+export async function getUsers(client: SlackClient): Promise<RawUser[]> {
+  const out: RawUser[] = [];
+  let cursor: string | undefined;
+  do {
+    console.log("getUsers", cursor || "start");
+    const response = await client.get<GetUsersResponse>("/users.list", { params: { limit: 1000, cursor } });
+    if (!response.data.ok) throw new SlackApiError(response.data.error ?? "unknown_error");
+    out.push(...(response.data.members ?? []));
+    cursor = response.data.response_metadata?.next_cursor || undefined;
+  } while (cursor);
+  return out;
 }
 
 export type AuthTestResult = {
@@ -94,9 +80,9 @@ type GetUserInfoResponse = {
   user?: RawUser;
 };
 
-export async function getUserInfo(userId: string): Promise<UserInfo | null> {
+export async function getUserInfo(client: SlackClient, userId: string): Promise<UserInfo | null> {
   try {
-    const response = await slackAxios.get<GetUserInfoResponse>("/users.info", { params: { user: userId } });
+    const response = await client.get<GetUserInfoResponse>("/users.info", { params: { user: userId } });
     if (!response.data.ok || !response.data.user) return null;
     const u = response.data.user;
     return {

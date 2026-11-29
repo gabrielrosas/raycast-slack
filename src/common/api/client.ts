@@ -35,8 +35,3 @@ export function slackErrorCode(error: unknown): string {
   if (axios.isAxiosError(error)) return error.response ? `http_${error.response.status}` : "network_error";
   return "unknown_error";
 }
-
-// Legacy single-token client. Removed once every API function takes a client.
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { token: legacyToken } = require("@raycast/api").getPreferenceValues() as { token?: string };
-export const slackAxios = createSlackClient(legacyToken ?? "");

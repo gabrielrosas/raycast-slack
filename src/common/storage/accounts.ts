@@ -18,24 +18,39 @@ async function saveStoredAccounts(accounts: Account[]): Promise<void> {
   await LocalStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts));
 }
 
+// Accounts are synced in parallel and each one records its status with a read-modify-write
+// of the same key. Serializing the writes keeps one account's update from erasing another's.
+let queue: Promise<unknown> = Promise.resolve();
+function serialized<T>(task: () => Promise<T>): Promise<T> {
+  const run = queue.then(task, task);
+  queue = run.catch(() => undefined);
+  return run;
+}
+
 /** Inserts or replaces the account with the same `teamId`, keeping its position. */
-export async function upsertStoredAccount(account: Account): Promise<void> {
-  const accounts = await loadStoredAccounts();
-  const idx = accounts.findIndex((a) => a.teamId === account.teamId);
-  const next = idx >= 0 ? accounts.map((a, i) => (i === idx ? account : a)) : [...accounts, account];
-  await saveStoredAccounts(next);
+export function upsertStoredAccount(account: Account): Promise<void> {
+  return serialized(async () => {
+    const accounts = await loadStoredAccounts();
+    const idx = accounts.findIndex((a) => a.teamId === account.teamId);
+    const next = idx >= 0 ? accounts.map((a, i) => (i === idx ? account : a)) : [...accounts, account];
+    await saveStoredAccounts(next);
+  });
 }
 
 /** Read-modify-write of one account. No-op when the account is not stored. */
-export async function updateStoredAccount(teamId: string, update: (account: Account) => Account): Promise<void> {
-  const accounts = await loadStoredAccounts();
-  if (!accounts.some((a) => a.teamId === teamId)) return;
-  await saveStoredAccounts(accounts.map((a) => (a.teamId === teamId ? update(a) : a)));
+export function updateStoredAccount(teamId: string, update: (account: Account) => Account): Promise<void> {
+  return serialized(async () => {
+    const accounts = await loadStoredAccounts();
+    if (!accounts.some((a) => a.teamId === teamId)) return;
+    await saveStoredAccounts(accounts.map((a) => (a.teamId === teamId ? update(a) : a)));
+  });
 }
 
-export async function removeStoredAccount(teamId: string): Promise<void> {
-  const accounts = await loadStoredAccounts();
-  await saveStoredAccounts(accounts.filter((a) => a.teamId !== teamId));
+export function removeStoredAccount(teamId: string): Promise<void> {
+  return serialized(async () => {
+    const accounts = await loadStoredAccounts();
+    await saveStoredAccounts(accounts.filter((a) => a.teamId !== teamId));
+  });
 }
 
 export async function getLocalToken(teamId: string): Promise<string | undefined> {

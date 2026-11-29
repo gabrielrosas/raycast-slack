@@ -1,4 +1,4 @@
-import { slackAxios, SlackApiError } from "./client";
+import { SlackApiError, SlackClient } from "./client";
 import { SlackMessage } from "./types";
 
 type GetHistoryFullResponse = {
@@ -10,10 +10,11 @@ type GetHistoryFullResponse = {
 };
 
 export async function getChannelMessages(
+  client: SlackClient,
   channelId: string,
   options: { oldest?: string; latest?: string; limit?: number } = {},
 ): Promise<{ messages: SlackMessage[]; truncated: boolean }> {
-  const response = await slackAxios.get<GetHistoryFullResponse>("/conversations.history", {
+  const response = await client.get<GetHistoryFullResponse>("/conversations.history", {
     params: {
       channel: channelId,
       limit: options.limit ?? 200,
@@ -41,12 +42,16 @@ type GetRepliesResponse = {
   response_metadata?: { next_cursor?: string };
 };
 
-export async function getThreadReplies(channelId: string, threadTs: string): Promise<SlackMessage[]> {
+export async function getThreadReplies(
+  client: SlackClient,
+  channelId: string,
+  threadTs: string,
+): Promise<SlackMessage[]> {
   const out: SlackMessage[] = [];
   let cursor: string | undefined;
 
   while (true) {
-    const response = await slackAxios.get<GetRepliesResponse>("/conversations.replies", {
+    const response = await client.get<GetRepliesResponse>("/conversations.replies", {
       params: { channel: channelId, ts: threadTs, limit: 200, cursor },
     });
 
