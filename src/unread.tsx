@@ -27,6 +27,7 @@ import { loadAllConversations, updateConversations } from "./common/storage/conv
 import { toggleIgnore, toggleFollow, getFollowed, MAX_TRACKED } from "./common/storage/follows";
 import { openConversation, openSlackUnreads } from "./common/slack";
 import { refreshUnreadCounts } from "./common/unread";
+import { botAccessories } from "./components/bot-accessory";
 import { NoAccountsEmptyView } from "./components/no-accounts";
 import { useAccountErrorToast } from "./components/use-accounts";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -278,6 +279,7 @@ function UnreadItem({
       accessories={[
         ...(count > 0 ? [{ text: { value: `${count}`, color: Color.Red } }] : [{ text: "0" }]),
         ...(isFollowed ? [{ icon: { source: Icon.Eye, tintColor: Color.Green } }] : []),
+        ...botAccessories(conversation),
         ...(workspace
           ? [{ tag: { value: accountLabel(workspace), color: accountColor(workspace) }, tooltip: "Workspace" }]
           : []),

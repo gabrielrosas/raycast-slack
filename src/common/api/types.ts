@@ -3,6 +3,8 @@ export type UserInfo = {
   nickname: string;
   name: string;
   image: string;
+  /** Bot, app or Slackbot (see `isBotUser`). Absent on caches written before this field existed. */
+  isBot?: boolean;
 };
 
 export type RichTextStyle = {
@@ -68,6 +70,8 @@ export type Conversation = {
   lastUsed?: number | null;
   topic?: string;
   unreadCount?: number;
+  /** DMs only: the other side is a bot, app or Slackbot. Filled by the sync. */
+  isBot?: boolean;
 };
 
 export type ChannelInfo = {

@@ -21,6 +21,7 @@ src/
 ├── sync.ts                   # Background sync (every 10min), every account with allSettled
 ├── components/
 │   ├── conversations-list.tsx # The actual list: search, type/tag filter, tags, follow/ignore, actions
+│   ├── bot-accessory.ts      # "Bot" tag accessory + colors shared by the list and Following
 │   ├── range-picker.tsx      # List of presets (Hoje, Não lidas, 24h, 7d, 30d, Customizado) + push-based Detail
 │   ├── messages-detail.tsx   # Detail with actions: Copy / Export / Ask AI / Translate / Summarize
 │   ├── summary.tsx           # AI summary view (structured Markdown output)
@@ -66,6 +67,7 @@ config/
 - **HTTP**: one axios instance per token from `createSlackClient`. Feature code gets it with `getAccountClient(account)` and passes it as the first argument of every `common/api` function. Don't import `axios` directly in feature code, and don't read preferences at module top level.
 - **Conversation keys**: conversation IDs are not unique across workspaces (Slack Connect). Anything keyed by conversation (React keys, follows, ignored, tag assignments, merged lists) uses `convKey(c)` = `${teamId}:${convId}`. Per-workspace caches (`conversations:T`, `users:T`) keep plain IDs.
 - **Storage updates**: patch through `updateConversations` (re-reads the key) instead of writing a whole object held in UI state; keep updates immutable.
+- **Bot tag**: `isBotUser()` in `common/api/users.ts` (`is_bot`, `profile.bot_id`, `USLACKBOT`, B/A ids; not `is_app_user`) sets `isBot` on `UserInfo` and, for DMs, on `Conversation` during sync. Optional field, no migration: old caches get it on the next sync. The tag is gray (`Color.SecondaryText`, never a workspace color) and shows even with one account. Type filter "Bots & Apps" and the search term "bot" use it.
 - **Multi-account UI**: workspace tag accessory and the Workspace dropdown section only render with 2+ accounts, so single-account UI stays unchanged.
 - **Errors**: API functions throw `SlackApiError` with the Slack `error` code (e.g. `not_in_channel`, `missing_scope`). Callers map to user-friendly hints via local `ERROR_HINTS` maps.
 - **Markdown rendering** prefers structured `blocks` (rich_text) over the legacy `text` field. `hasRichText()` is the guard.

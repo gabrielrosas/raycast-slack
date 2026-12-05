@@ -5,12 +5,32 @@ type RawUser = {
   id: string;
   name: string;
   real_name: string;
+  is_bot?: boolean;
   profile: {
     real_name: string;
     image_original: string;
     image_32: string;
+    bot_id?: string;
   };
 };
+
+/**
+ * Bots, apps and Slackbot. `is_app_user` is deliberately ignored: it flags users who
+ * authorized the calling app, not users that are apps.
+ */
+export function isBotUser(user: Pick<RawUser, "id" | "is_bot" | "profile">): boolean {
+  return Boolean(user.is_bot || user.profile?.bot_id || user.id === "USLACKBOT" || /^[BA]/.test(user.id));
+}
+
+function toUserInfo(user: RawUser): UserInfo {
+  return {
+    id: user.id,
+    nickname: user.name,
+    name: user.real_name || user.profile.real_name,
+    image: user.profile.image_32,
+    ...(isBotUser(user) && { isBot: true }),
+  };
+}
 
 type GetUsersResponse = {
   ok: boolean;
@@ -63,14 +83,7 @@ export async function authTest(client: SlackClient): Promise<AuthTestResult> {
 
 export function buildUserDirectory(users: RawUser[]): Record<string, UserInfo> {
   const dir: Record<string, UserInfo> = {};
-  for (const user of users) {
-    dir[user.id] = {
-      id: user.id,
-      nickname: user.name,
-      name: user.real_name || user.profile.real_name,
-      image: user.profile.image_32,
-    };
-  }
+  for (const user of users) dir[user.id] = toUserInfo(user);
   return dir;
 }
 
@@ -84,13 +97,7 @@ export async function getUserInfo(client: SlackClient, userId: string): Promise<
   try {
     const response = await client.get<GetUserInfoResponse>("/users.info", { params: { user: userId } });
     if (!response.data.ok || !response.data.user) return null;
-    const u = response.data.user;
-    return {
-      id: u.id,
-      nickname: u.name,
-      name: u.real_name || u.profile.real_name,
-      image: u.profile.image_32,
-    };
+    return toUserInfo(response.data.user);
   } catch (error) {
     console.error(`[users.info] Error fetching ${userId}:`, error);
     return null;

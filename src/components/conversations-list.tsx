@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { NoAccountsEmptyView } from "./no-accounts";
 import RangePicker from "./range-picker";
 import { useAccountErrorToast } from "./use-accounts";
+import { BOT_ICON, BOT_SEARCH_TERM, BOT_TAG_COLOR, botAccessories } from "./bot-accessory";
 
 function normalize(text: string): string {
   return text
@@ -18,7 +19,7 @@ function normalize(text: string): string {
     .replace(/[\u0300-\u036f]/g, "");
 }
 
-/** `extraFields`: tag names and, with 2+ accounts, the workspace label (same weight as tags). */
+/** `extraFields`: tag names, "bot" for bot/app DMs and, with 2+ accounts, the workspace label (same weight as tags). */
 function scoreMatch(query: string, conversation: Conversation, extraFields: string[]): number {
   if (!query) return 0;
 
@@ -49,7 +50,7 @@ const TAG_PREFIX = "tag:";
 const WORKSPACE_PREFIX = "ws:";
 
 /** Keys the type filter accepts. Most map 1:1 to a `Conversation["type"]`; `channels` groups both kinds. */
-export type TypeFilter = "im" | "mpim" | "channels" | "channel" | "private_channel";
+export type TypeFilter = "im" | "mpim" | "channels" | "channel" | "private_channel" | "bots";
 
 const CONVERSATION_TYPES: {
   value: TypeFilter;
@@ -57,6 +58,8 @@ const CONVERSATION_TYPES: {
   icon: Icon;
   color: Color;
   types: Conversation["type"][];
+  /** Extra condition on top of `types`. */
+  match?: (conversation: Conversation) => boolean;
 }[] = [
   { value: "im", title: "DMs", icon: Icon.Person, color: Color.SecondaryText, types: ["im"] },
   { value: "mpim", title: "Group DMs", icon: Icon.TwoPeople, color: Color.Yellow, types: ["mpim"] },
@@ -75,6 +78,14 @@ const CONVERSATION_TYPES: {
     color: Color.Red,
     types: ["private_channel"],
   },
+  {
+    value: "bots",
+    title: "Bots & Apps",
+    icon: BOT_ICON,
+    color: BOT_TAG_COLOR,
+    types: ["im"],
+    match: (c) => Boolean(c.isBot),
+  },
 ];
 
 function matchesFilter(conversation: Conversation, filter: string, convTags: Record<string, string[]>): boolean {
@@ -82,7 +93,8 @@ function matchesFilter(conversation: Conversation, filter: string, convTags: Rec
   if (filter.startsWith(TYPE_PREFIX)) {
     const key = filter.slice(TYPE_PREFIX.length);
     const entry = CONVERSATION_TYPES.find((t) => t.value === key);
-    return entry ? entry.types.includes(conversation.type) : true;
+    if (!entry) return true;
+    return entry.types.includes(conversation.type) && (!entry.match || entry.match(conversation));
   }
   if (filter.startsWith(TAG_PREFIX)) {
     return (convTags[convKey(conversation)] || []).includes(filter.slice(TAG_PREFIX.length));
@@ -160,6 +172,7 @@ function ConversationItem({
                 .map((id) => tagsById[id])
                 .filter(Boolean)
                 .map((tag) => ({ tag: { value: tag.name, color: tag.color } })),
+              ...botAccessories(conversation),
               ...(workspace
                 ? [{ tag: { value: accountLabel(workspace), color: accountColor(workspace) }, tooltip: "Workspace" }]
                 : []),
@@ -293,9 +306,10 @@ export default function ConversationsList({ initialType }: ConversationsListProp
 
   const getSearchExtras = useCallback(
     (conversation: Conversation) => {
-      const tagNames = (convTags[convKey(conversation)] || []).map((id) => tagsById[id]?.name).filter(Boolean);
+      const extras = (convTags[convKey(conversation)] || []).map((id) => tagsById[id]?.name).filter(Boolean);
+      if (conversation.isBot) extras.push(BOT_SEARCH_TERM);
       const account = multiAccount ? accountsById.get(conversation.teamId) : undefined;
-      return account ? [...tagNames, accountLabel(account)] : tagNames;
+      return account ? [...extras, accountLabel(account)] : extras;
     },
     [convTags, tagsById, multiAccount, accountsById],
   );
