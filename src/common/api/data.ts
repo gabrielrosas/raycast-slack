@@ -61,7 +61,13 @@ export async function getData(
     if (conversation.is_im) {
       const user = userDirectory[conversation.user!];
       if (!user) continue;
-      conversationsFormat[conversation.id] = { ...base, name: user.name, type: "im", image: user.image };
+      conversationsFormat[conversation.id] = {
+        ...base,
+        name: user.name,
+        type: "im",
+        image: user.image,
+        ...(user.isBot && { isBot: true }),
+      };
     } else if (conversation.is_channel && !conversation.is_mpim) {
       conversationsFormat[conversation.id] = {
         ...base,
